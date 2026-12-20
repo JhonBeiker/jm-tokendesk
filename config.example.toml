@@ -1,0 +1,80 @@
+# Configuración de jm-tokendesk
+# Copia este archivo como `config.toml` junto al ejecutable (o en la raíz del proyecto).
+# Las claves API también pueden definirse en `.env` o variables de entorno:
+#   OPENAI_ADMIN_API_KEY, ANTHROPIC_ADMIN_API_KEY
+
+[general]
+# Proveedores activos. Puedes usar uno o combinar varios:
+# Opciones válidas: "openai", "anthropic", "local_cli", "mock"
+providers = ["local_cli"]
+
+# Intervalo de actualización en segundos (mínimo recomendado: 15)
+refresh_interval_secs = 60
+
+# Límite diario de tokens para el cálculo de alertas de color
+daily_token_limit = 500000
+
+# Umbrales de alerta (fracción del límite diario: 0.70 = 70%, 0.90 = 90%)
+warning_threshold = 0.70
+critical_threshold = 0.90
+
+[ui]
+# Opacidad del fondo del widget (0.45 a 1.0)
+opacity = 0.92
+# Mantener siempre encima de otras ventanas
+always_on_top = true
+# Mostrar ícono en la barra de tareas de Windows
+show_in_taskbar = false
+# Mostrar panel opcional de tokens/costo diario debajo de la cuota
+show_tokens_panel = false
+# Mostrar lista de modelos cuando el panel de tokens está activo
+show_models_by_default = true
+
+[pricing]
+# Tarifas por defecto en USD por cada 1,000,000 de tokens
+default_input_per_million = 2.50
+default_output_per_million = 10.00
+
+# Tarifas personalizadas por modelo (opcional; coincide por nombre o subcadena)
+[pricing.models."claude-sonnet"]
+input_per_million = 3.00
+output_per_million = 15.00
+
+[pricing.models."gemini-flash"]
+input_per_million = 0.15
+output_per_million = 0.60
+
+[pricing.models."gpt-5"]
+input_per_million = 2.00
+output_per_million = 8.00
+
+[providers.agy_quota]
+# Consulta cuota oficial (Weekly + 5-Hour Limit Remaining) vía `agy usage --json`
+enabled = true
+command = "agy"
+
+[providers.openai]
+# Admin API Key de OpenAI (también se lee desde OPENAI_ADMIN_API_KEY)
+api_key = ""
+endpoint = "https://api.openai.com/v1/organization/usage/completions"
+input_price_per_million = 2.50
+output_price_per_million = 10.00
+
+[providers.anthropic]
+# Admin API Key de Anthropic (también se lee desde ANTHROPIC_ADMIN_API_KEY)
+api_key = ""
+endpoint = "https://api.anthropic.com/v1/organizations/usage_report/messages"
+input_price_per_million = 3.00
+output_price_per_million = 15.00
+
+[providers.local_cli]
+# Escanea automáticamente herramientas instaladas en el equipo:
+scan_claude_code = true   # ~/.claude/projects/**/*.jsonl
+scan_codex = true         # ~/.codex/sessions/**/*.jsonl
+scan_gemini_cli = true    # ~/.gemini/tmp/*/chats/session-*.json
+scan_antigravity = true   # ~/.gemini/antigravity*/brain/*/.system_generated/logs/transcript.jsonl
+scan_cursor = true        # %APPDATA%\Cursor\User\globalStorage\state.vscdb
+# Rutas adicionales opcionales a directorios o archivos JSONL
+extra_paths = []
+input_price_per_million = 3.00
+output_price_per_million = 15.00

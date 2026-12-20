@@ -1,0 +1,23 @@
+[package]
+name = "jm-tokendesk"
+version = "0.1.0"
+edition = "2021"
+description = "Widget flotante de escritorio en Windows para monitorear consumo de tokens de IA"
+
+[dependencies]
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+dotenvy = "0.15"
+dirs = "6"
+rusqlite = { version = "0.32", features = ["bundled"] }
+
+[profile.release]
+opt-level = "z"     # Optimiza para el menor tamaño de binario posible
+lto = true          # Link-Time Optimization completa
+codegen-units = 1   # Mejor optimización a costa de tiempo de compilación
+strip = true        # Elimina símbolos de depuración del ejecutable final
+panic = "abort"     # Reduce tamaño evitando tablas de unwinding
