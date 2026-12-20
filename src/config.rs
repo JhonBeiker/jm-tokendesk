@@ -412,3 +412,53 @@ pub fn open_config_in_editor() -> Result<(), String> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pricing_prefers_custom_model_over_defaults() {
+        let mut pricing = PricingConfig::default();
+        pricing.models.insert(
+            "claude-sonnet".to_string(),
+            ModelPricing {
+                input_per_million: 4.5,
+                output_per_million: 20.0,
+            },
+        );
+
+        assert_eq!(
+            pricing.resolve_for_model("claude-sonnet-4-5", 1.0, 2.0),
+            (4.5, 20.0)
+        );
+        assert_eq!(
+            pricing.resolve_for_model("gemini-2.5-flash", 1.0, 2.0),
+            (0.15, 0.60)
+        );
+        assert_eq!(
+            pricing.resolve_for_model("unknown-custom-model", 1.25, 5.0),
+            (1.25, 5.0)
+        );
+    }
+
+    #[test]
+    fn sanitize_clamps_invalid_values() {
+        let mut cfg = AppConfig::default();
+        cfg.general.refresh_interval_secs = 0;
+        cfg.general.daily_token_limit = 0;
+        cfg.general.warning_threshold = 0.85;
+        cfg.general.critical_threshold = 0.50;
+        cfg.general.providers.clear();
+        cfg.ui.opacity = 0.10;
+
+        cfg.sanitize();
+
+        assert_eq!(cfg.general.refresh_interval_secs, 5);
+        assert_eq!(cfg.general.daily_token_limit, 1);
+        assert_eq!(cfg.general.warning_threshold, 0.85);
+        assert_eq!(cfg.general.critical_threshold, 0.85);
+        assert_eq!(cfg.general.providers, vec!["local_cli".to_string()]);
+        assert_eq!(cfg.ui.opacity, 0.45);
+    }
+}

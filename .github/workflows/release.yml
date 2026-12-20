@@ -22,6 +22,10 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
+      - name: Run tests
+        shell: pwsh
+        run: cargo test
+
       - name: Ensure Inno Setup 6 is installed
         shell: pwsh
         run: |
