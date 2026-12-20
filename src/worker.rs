@@ -1,3 +1,4 @@
+use crate::app_state::trim_working_set;
 use crate::history::HistoryStore;
 use crate::models::{FetchStatus, WidgetState};
 use crate::providers::agy_quota::AgyQuotaProvider;
@@ -39,11 +40,13 @@ pub fn spawn_worker(
             }
 
             let summary = store.load_summary();
+            store.shrink_memory();
             if let Ok(mut guard) = state.lock() {
                 guard.history = summary;
             }
             egui_ctx.request_repaint();
         }
+        trim_working_set();
 
         let mut paused = false;
 
@@ -138,7 +141,9 @@ fn run_fetch(
     let updated_history = match (&token_result, history) {
         (Ok(usage), Some(store)) => {
             store.record_today_usage(usage);
-            Some(store.load_summary())
+            let summary = store.load_summary();
+            store.shrink_memory();
+            Some(summary)
         }
         _ => None,
     };
@@ -193,4 +198,5 @@ fn run_fetch(
     }
 
     egui_ctx.request_repaint();
+    trim_working_set();
 }

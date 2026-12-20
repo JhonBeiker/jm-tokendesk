@@ -1,4 +1,4 @@
-use crate::app_state::{is_valid_window_pos, PersistedState};
+use crate::app_state::{is_valid_window_pos, trim_working_set, PersistedState};
 use crate::config::{open_config_in_editor, AppConfig};
 use crate::history::{export_history_csv, HistorySummary};
 use crate::models::{
@@ -268,6 +268,8 @@ impl TokenWidgetApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(visible));
         if visible {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        } else {
+            trim_working_set();
         }
         ctx.request_repaint();
     }
@@ -467,12 +469,16 @@ impl eframe::App for TokenWidgetApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        // Mantiene actualizado el contador regresivo "Se reinicia en ..."
-        ctx.request_repaint_after(Duration::from_secs(30));
         self.process_tray_actions(ctx);
         if let Ok(info) = self.update_rx.try_recv() {
             self.available_update = Some(info);
         }
+
+        // Cuando está oculto en la bandeja no programamos repintados periódicos (0% CPU).
+        if !self.hidden_to_tray {
+            ctx.request_repaint_after(Duration::from_secs(60));
+        }
+
         self.maybe_persist_state(ctx, false);
 
         let snapshot = match self.state.lock() {

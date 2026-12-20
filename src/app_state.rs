@@ -134,3 +134,22 @@ impl Drop for SingleInstanceGuard {
         }
     }
 }
+
+/// Libera páginas de memoria inactivas del proceso al sistema operativo (ej. tras el escaneo inicial
+/// o al ocultar el widget en la bandeja del sistema).
+pub fn trim_working_set() {
+    #[cfg(windows)]
+    {
+        extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn SetProcessWorkingSetSize(
+                h_process: *mut core::ffi::c_void,
+                dw_minimum_working_set_size: usize,
+                dw_maximum_working_set_size: usize,
+            ) -> i32;
+        }
+        unsafe {
+            let _ = SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+        }
+    }
+}

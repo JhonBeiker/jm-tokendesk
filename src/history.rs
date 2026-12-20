@@ -74,7 +74,9 @@ impl HistoryStore {
 
     fn init_schema(&self) -> rusqlite::Result<()> {
         self.conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS daily_usage (
+            "PRAGMA cache_size = -256;
+             PRAGMA mmap_size = 0;
+             CREATE TABLE IF NOT EXISTS daily_usage (
                 date TEXT PRIMARY KEY,
                 total_tokens INTEGER NOT NULL,
                 input_tokens INTEGER NOT NULL,
@@ -92,6 +94,10 @@ impl HistoryStore {
                 PRIMARY KEY (date, provider)
             );",
         )
+    }
+
+    pub fn shrink_memory(&self) {
+        let _ = self.conn.execute_batch("PRAGMA shrink_memory;");
     }
 
     /// Registra o actualiza el consumo total diario y el desglose por proveedor para `date`.

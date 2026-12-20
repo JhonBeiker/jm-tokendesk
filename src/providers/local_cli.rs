@@ -358,22 +358,41 @@ impl LocalCliProvider {
             Err(_) => return,
         };
         let _ = conn.busy_timeout(Duration::from_millis(500));
+        let _ = conn.execute_batch("PRAGMA cache_size = -256; PRAGMA mmap_size = 0;");
 
-        let mut stmt = match conn.prepare(
+        // En consultas frecuentes del día actual, prefiltramos en SQL para evitar deserializar
+        // miles de registros históricos de Cursor en cada ciclo de 60s.
+        let single_day_query = since == until;
+        let local_pat = format!("%{}%", since.format("%Y-%m-%d"));
+        let utc_pat = format!("%{}%", chrono::Utc::now().format("%Y-%m-%d"));
+
+        let mut rows_raw: Vec<String> = Vec::new();
+        if single_day_query {
+            if let Ok(mut stmt) = conn.prepare(
+                "SELECT value FROM cursorDiskKV \
+                 WHERE key LIKE 'bubbleId:%' \
+                 AND value LIKE '%tokenCount%' \
+                 AND (value LIKE ?1 OR value LIKE ?2 OR value LIKE '%\"createdAt\":1%')",
+            ) {
+                if let Ok(rows) = stmt.query_map([&local_pat, &utc_pat], |row| row.get::<_, String>(0)) {
+                    for raw in rows.flatten() {
+                        rows_raw.push(raw);
+                    }
+                }
+            }
+        } else if let Ok(mut stmt) = conn.prepare(
             "SELECT value FROM cursorDiskKV \
              WHERE key LIKE 'bubbleId:%' \
              AND value LIKE '%tokenCount%'",
         ) {
-            Ok(s) => s,
-            Err(_) => return,
-        };
+            if let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0)) {
+                for raw in rows.flatten() {
+                    rows_raw.push(raw);
+                }
+            }
+        }
 
-        let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
-            Ok(r) => r,
-            Err(_) => return,
-        };
-
-        for raw in rows.flatten() {
+        for raw in rows_raw {
             let val: Value = match serde_json::from_str(&raw) {
                 Ok(v) => v,
                 Err(_) => continue,
