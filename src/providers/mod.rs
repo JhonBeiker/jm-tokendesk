@@ -6,6 +6,8 @@ pub mod openai;
 
 use crate::config::AppConfig;
 use crate::models::{ProviderError, TokenUsage};
+use chrono::NaiveDate;
+use std::collections::BTreeMap;
 
 /// Contrato modular para cualquier fuente de datos de consumo de tokens.
 /// Debe ser `Send + Sync` para ejecutarse de forma segura en el hilo secundario.
@@ -15,6 +17,11 @@ pub trait TokenProvider: Send + Sync {
 
     /// Consulta el consumo acumulado del día actual.
     fn fetch_today_usage(&self) -> Result<TokenUsage, ProviderError>;
+
+    /// Consulta el historial diario desde `since` hasta hoy (opcional; usado para poblar la gráfica de 7 días y el mes).
+    fn fetch_daily_history(&self, _since: NaiveDate) -> BTreeMap<NaiveDate, TokenUsage> {
+        BTreeMap::new()
+    }
 }
 
 /// Proveedor compuesto que combina múltiples fuentes en una sola vista agregada.
@@ -94,6 +101,31 @@ impl TokenProvider for CompositeProvider {
         Err(last_err.unwrap_or_else(|| {
             ProviderError::ConfigError("Ningún proveedor devolvió datos".to_string())
         }))
+    }
+
+    fn fetch_daily_history(&self, since: NaiveDate) -> BTreeMap<NaiveDate, TokenUsage> {
+        let mut combined: BTreeMap<NaiveDate, TokenUsage> = BTreeMap::new();
+        for provider in &self.providers {
+            for (date, usage) in provider.fetch_daily_history(since) {
+                let entry = combined.entry(date).or_default();
+                if usage.by_model.is_empty() {
+                    entry.input_tokens = entry.input_tokens.saturating_add(usage.input_tokens);
+                    entry.output_tokens = entry.output_tokens.saturating_add(usage.output_tokens);
+                    entry.estimated_cost_usd += usage.estimated_cost_usd;
+                } else {
+                    for m in usage.by_model {
+                        entry.record_model(
+                            &m.provider,
+                            &m.model,
+                            m.input_tokens,
+                            m.output_tokens,
+                            m.estimated_cost_usd,
+                        );
+                    }
+                }
+            }
+        }
+        combined
     }
 }
 

@@ -31,6 +31,13 @@ pub fn spawn_worker(
     thread::spawn(move || {
         let history = HistoryStore::open_default();
         if let Some(ref store) = history {
+            // Backfill automático de los últimos 31 días desde logs locales para poblar
+            // la gráfica de 7 días y el acumulado mensual al instante.
+            let since = Local::now().date_naive() - chrono::Duration::days(31);
+            for (date, usage) in token_provider.fetch_daily_history(since) {
+                let _ = store.record_day_usage(date, &usage);
+            }
+
             let summary = store.load_summary();
             if let Ok(mut guard) = state.lock() {
                 guard.history = summary;
@@ -130,11 +137,7 @@ fn run_fetch(
 
     let updated_history = match (&token_result, history) {
         (Ok(usage), Some(store)) => {
-            store.record_today(
-                usage.input_tokens,
-                usage.output_tokens,
-                usage.estimated_cost_usd,
-            );
+            store.record_today_usage(usage);
             Some(store.load_summary())
         }
         _ => None,

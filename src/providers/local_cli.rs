@@ -1,10 +1,10 @@
 use crate::config::PricingConfig;
 use crate::models::{ProviderError, TokenUsage};
 use crate::providers::TokenProvider;
-use chrono::{DateTime, Local, NaiveDate, Utc};
+use chrono::{DateTime, Local, NaiveDate, TimeZone};
 use rusqlite::{Connection, OpenFlags};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -54,10 +54,11 @@ impl LocalCliProvider {
         }
     }
 
-    fn record(
+    fn record_for_date(
         &self,
-        acc: &mut TokenUsage,
+        by_day: &mut BTreeMap<NaiveDate, TokenUsage>,
         active_sources: &mut BTreeSet<&'static str>,
+        date: NaiveDate,
         provider: &'static str,
         model: &str,
         input_tokens: u64,
@@ -73,24 +74,30 @@ impl LocalCliProvider {
             self.fallback_output_price,
         );
         let cost = TokenUsage::calculate_cost(input_tokens, output_tokens, in_price, out_price);
+        let acc = by_day.entry(date).or_default();
         acc.record_model(provider, &clean_model, input_tokens, output_tokens, cost);
         active_sources.insert(provider);
     }
 
-    /// Escanea logs JSONL de Claude Code (`~/.claude/projects`).
+    /// Escanea logs JSONL de Claude Code (`~/.claude/projects`) deduplicando chunks por `message.id`.
     fn scan_claude(
         &self,
         root: &Path,
-        today: NaiveDate,
-        acc: &mut TokenUsage,
+        since: NaiveDate,
+        until: NaiveDate,
+        by_day: &mut BTreeMap<NaiveDate, TokenUsage>,
         active: &mut BTreeSet<&'static str>,
     ) {
-        for path in collect_files_modified_today(root, today, "jsonl") {
+        for path in collect_files_modified_since(root, since, "jsonl") {
             let file = match File::open(&path) {
                 Ok(f) => f,
                 Err(_) => continue,
             };
             let reader = BufReader::new(file);
+            // Deduplica múltiples eventos de streaming del mismo `message.id` conservando el último/máximo.
+            let mut deduped: HashMap<String, (NaiveDate, String, u64, u64)> = HashMap::new();
+            let mut anonymous: Vec<(NaiveDate, String, u64, u64)> = Vec::new();
+
             for line in reader.lines().map_while(Result::ok) {
                 let trimmed = line.trim();
                 if trimmed.is_empty() || !trimmed.contains("usage") {
@@ -100,7 +107,10 @@ impl LocalCliProvider {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
-                if !is_event_today(&val, "timestamp", today) {
+                let Some(event_date) = parse_event_date(&val, "timestamp") else {
+                    continue;
+                };
+                if event_date < since || event_date > until {
                     continue;
                 }
                 let msg = val.get("message");
@@ -118,7 +128,25 @@ impl LocalCliProvider {
                     None => continue,
                 };
                 let (inp, out) = extract_standard_usage(usage);
-                self.record(acc, active, "Claude Code", model, inp, out);
+                if inp == 0 && out == 0 {
+                    continue;
+                }
+
+                if let Some(msg_id) = msg.and_then(|m| m.get("id")).and_then(|v| v.as_str()) {
+                    deduped
+                        .entry(msg_id.to_string())
+                        .and_modify(|entry| {
+                            entry.2 = entry.2.max(inp);
+                            entry.3 = entry.3.max(out);
+                        })
+                        .or_insert_with(|| (event_date, model.to_string(), inp, out));
+                } else {
+                    anonymous.push((event_date, model.to_string(), inp, out));
+                }
+            }
+
+            for (date, model, inp, out) in deduped.into_values().chain(anonymous) {
+                self.record_for_date(by_day, active, date, "Claude Code", &model, inp, out);
             }
         }
     }
@@ -127,11 +155,12 @@ impl LocalCliProvider {
     fn scan_codex_dir(
         &self,
         root: &Path,
-        today: NaiveDate,
-        acc: &mut TokenUsage,
+        since: NaiveDate,
+        until: NaiveDate,
+        by_day: &mut BTreeMap<NaiveDate, TokenUsage>,
         active: &mut BTreeSet<&'static str>,
     ) {
-        for path in collect_files_modified_today(root, today, "jsonl") {
+        for path in collect_files_modified_since(root, since, "jsonl") {
             let file = match File::open(&path) {
                 Ok(f) => f,
                 Err(_) => continue,
@@ -149,7 +178,6 @@ impl LocalCliProvider {
                     Err(_) => continue,
                 };
 
-                // Detecta el modelo activo en eventos de contexto/sesión.
                 if let Some(m) = val
                     .get("payload")
                     .and_then(|p| p.get("model"))
@@ -164,7 +192,10 @@ impl LocalCliProvider {
                 if !trimmed.contains("tokens") {
                     continue;
                 }
-                if !is_event_today(&val, "timestamp", today) {
+                let Some(event_date) = parse_event_date(&val, "timestamp") else {
+                    continue;
+                };
+                if event_date < since || event_date > until {
                     continue;
                 }
 
@@ -176,7 +207,7 @@ impl LocalCliProvider {
 
                 if let Some(u) = usage {
                     let (inp, out) = extract_standard_usage(u);
-                    self.record(acc, active, "Codex", &session_model, inp, out);
+                    self.record_for_date(by_day, active, event_date, "Codex", &session_model, inp, out);
                 }
             }
         }
@@ -186,12 +217,12 @@ impl LocalCliProvider {
     fn scan_gemini(
         &self,
         root: &Path,
-        today: NaiveDate,
-        acc: &mut TokenUsage,
+        since: NaiveDate,
+        until: NaiveDate,
+        by_day: &mut BTreeMap<NaiveDate, TokenUsage>,
         active: &mut BTreeSet<&'static str>,
     ) {
-        for path in collect_files_modified_today(root, today, "json") {
-            // Filtramos solo archivos de sesión dentro de carpetas `chats`.
+        for path in collect_files_modified_since(root, since, "json") {
             let is_chat = path
                 .parent()
                 .and_then(|p| p.file_name())
@@ -217,7 +248,10 @@ impl LocalCliProvider {
             };
 
             for msg in messages {
-                if !is_event_today(msg, "timestamp", today) {
+                let Some(event_date) = parse_event_date(msg, "timestamp") else {
+                    continue;
+                };
+                if event_date < since || event_date > until {
                     continue;
                 }
                 let tokens = match msg.get("tokens") {
@@ -229,15 +263,14 @@ impl LocalCliProvider {
                     .and_then(|v| v.as_str())
                     .unwrap_or("gemini");
 
+                // Excluimos `cached` para no inflar el consumo real con relecturas del prefijo en caché.
                 let input = tokens.get("input").and_then(|v| v.as_u64()).unwrap_or(0);
-                let cached = tokens.get("cached").and_then(|v| v.as_u64()).unwrap_or(0);
                 let output = tokens.get("output").and_then(|v| v.as_u64()).unwrap_or(0);
                 let thoughts = tokens.get("thoughts").and_then(|v| v.as_u64()).unwrap_or(0);
                 let tool = tokens.get("tool").and_then(|v| v.as_u64()).unwrap_or(0);
 
-                let total_in = input.saturating_add(cached);
                 let total_out = output.saturating_add(thoughts).saturating_add(tool);
-                self.record(acc, active, "Gemini CLI", model, total_in, total_out);
+                self.record_for_date(by_day, active, event_date, "Gemini CLI", model, input, total_out);
             }
         }
     }
@@ -246,8 +279,9 @@ impl LocalCliProvider {
     fn scan_antigravity_brain(
         &self,
         brain_dir: &Path,
-        today: NaiveDate,
-        acc: &mut TokenUsage,
+        since: NaiveDate,
+        until: NaiveDate,
+        by_day: &mut BTreeMap<NaiveDate, TokenUsage>,
         active: &mut BTreeSet<&'static str>,
     ) {
         let entries = match fs::read_dir(brain_dir) {
@@ -261,7 +295,7 @@ impl LocalCliProvider {
                 .join(".system_generated")
                 .join("logs")
                 .join("transcript.jsonl");
-            if !transcript.is_file() || !is_modified_today(&transcript, today) {
+            if !transcript.is_file() || !is_modified_since(&transcript, since) {
                 continue;
             }
 
@@ -279,15 +313,16 @@ impl LocalCliProvider {
                     Ok(v) => v,
                     Err(_) => continue,
                 };
-                if !is_event_today(&val, "created_at", today) {
+                let Some(event_date) = parse_event_date(&val, "created_at") else {
+                    continue;
+                };
+                if event_date < since || event_date > until {
                     continue;
                 }
+                // Contamos únicamente tokens nuevos (`input_tokens` + `output_tokens`),
+                // sin sumar `cache_read_tokens` (relectura de contexto en caché que inflaba x10-x20).
                 let inp = val
                     .get("input_tokens")
-                    .and_then(|v| v.as_u64())
-                    .unwrap_or(0);
-                let cache = val
-                    .get("cache_read_tokens")
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0);
                 let out = val
@@ -299,28 +334,22 @@ impl LocalCliProvider {
                     .and_then(|v| v.as_str())
                     .unwrap_or("antigravity");
 
-                self.record(
-                    acc,
-                    active,
-                    "Antigravity",
-                    model,
-                    inp.saturating_add(cache),
-                    out,
-                );
+                self.record_for_date(by_day, active, event_date, "Antigravity", model, inp, out);
             }
         }
     }
 
-    /// Lee consumo diario desde SQLite de Cursor (`%APPDATA%\Cursor\User\globalStorage\state.vscdb`)
+    /// Lee consumo desde SQLite de Cursor (`%APPDATA%\Cursor\User\globalStorage\state.vscdb`)
     /// en modo solo lectura para no bloquear el IDE.
     fn scan_cursor_db(
         &self,
         db_path: &Path,
-        today: NaiveDate,
-        acc: &mut TokenUsage,
+        since: NaiveDate,
+        until: NaiveDate,
+        by_day: &mut BTreeMap<NaiveDate, TokenUsage>,
         active: &mut BTreeSet<&'static str>,
     ) {
-        if !db_path.is_file() {
+        if !db_path.is_file() || !is_modified_since(db_path, since) {
             return;
         }
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
@@ -330,20 +359,16 @@ impl LocalCliProvider {
         };
         let _ = conn.busy_timeout(Duration::from_millis(500));
 
-        let local_date = format!("%{}%", today.format("%Y-%m-%d"));
-        let utc_date = format!("%{}%", Utc::now().format("%Y-%m-%d"));
-
         let mut stmt = match conn.prepare(
             "SELECT value FROM cursorDiskKV \
              WHERE key LIKE 'bubbleId:%' \
-             AND value LIKE '%tokenCount%' \
-             AND (value LIKE ?1 OR value LIKE ?2)",
+             AND value LIKE '%tokenCount%'",
         ) {
             Ok(s) => s,
             Err(_) => return,
         };
 
-        let rows = match stmt.query_map([&local_date, &utc_date], |row| row.get::<_, String>(0)) {
+        let rows = match stmt.query_map([], |row| row.get::<_, String>(0)) {
             Ok(r) => r,
             Err(_) => return,
         };
@@ -353,7 +378,10 @@ impl LocalCliProvider {
                 Ok(v) => v,
                 Err(_) => continue,
             };
-            if !is_event_today(&val, "createdAt", today) {
+            let Some(event_date) = parse_event_date(&val, "createdAt") else {
+                continue;
+            };
+            if event_date < since || event_date > until {
                 continue;
             }
             let tc = match val.get("tokenCount") {
@@ -373,41 +401,39 @@ impl LocalCliProvider {
                 .or_else(|| val.get("model").and_then(|v| v.as_str()))
                 .unwrap_or("cursor");
 
-            self.record(acc, active, "Cursor", model, inp, out);
+            self.record_for_date(by_day, active, event_date, "Cursor", model, inp, out);
         }
     }
-}
 
-impl TokenProvider for LocalCliProvider {
-    fn name(&self) -> &str {
-        "Local"
-    }
-
-    fn fetch_today_usage(&self) -> Result<TokenUsage, ProviderError> {
-        let today = Local::now().date_naive();
-        let mut acc = TokenUsage::default();
+    fn scan_range(
+        &self,
+        since: NaiveDate,
+        until: NaiveDate,
+    ) -> (BTreeMap<NaiveDate, TokenUsage>, Vec<String>, BTreeSet<&'static str>) {
+        let mut by_day: BTreeMap<NaiveDate, TokenUsage> = BTreeMap::new();
+        let mut detected_providers: Vec<String> = Vec::new();
         let mut active_sources: BTreeSet<&'static str> = BTreeSet::new();
 
         if let Some(home) = dirs::home_dir() {
             if self.scan_claude_code {
                 let p = home.join(".claude").join("projects");
                 if p.exists() {
-                    acc.detected_providers.push("Claude Code".to_string());
-                    self.scan_claude(&p, today, &mut acc, &mut active_sources);
+                    detected_providers.push("Claude Code".to_string());
+                    self.scan_claude(&p, since, until, &mut by_day, &mut active_sources);
                 }
             }
             if self.scan_codex {
                 let p = home.join(".codex").join("sessions");
                 if p.exists() {
-                    acc.detected_providers.push("Codex".to_string());
-                    self.scan_codex_dir(&p, today, &mut acc, &mut active_sources);
+                    detected_providers.push("Codex".to_string());
+                    self.scan_codex_dir(&p, since, until, &mut by_day, &mut active_sources);
                 }
             }
             if self.scan_gemini_cli {
                 let p = home.join(".gemini").join("tmp");
                 if p.exists() {
-                    acc.detected_providers.push("Gemini CLI".to_string());
-                    self.scan_gemini(&p, today, &mut acc, &mut active_sources);
+                    detected_providers.push("Gemini CLI".to_string());
+                    self.scan_gemini(&p, since, until, &mut by_day, &mut active_sources);
                 }
             }
             if self.scan_antigravity {
@@ -417,11 +443,17 @@ impl TokenProvider for LocalCliProvider {
                     let brain = gemini_root.join(sub).join("brain");
                     if brain.exists() {
                         found_ag = true;
-                        self.scan_antigravity_brain(&brain, today, &mut acc, &mut active_sources);
+                        self.scan_antigravity_brain(
+                            &brain,
+                            since,
+                            until,
+                            &mut by_day,
+                            &mut active_sources,
+                        );
                     }
                 }
                 if found_ag {
-                    acc.detected_providers.push("Antigravity".to_string());
+                    detected_providers.push("Antigravity".to_string());
                 }
             }
         }
@@ -434,8 +466,8 @@ impl TokenProvider for LocalCliProvider {
                     .join("globalStorage")
                     .join("state.vscdb");
                 if db.is_file() {
-                    acc.detected_providers.push("Cursor".to_string());
-                    self.scan_cursor_db(&db, today, &mut acc, &mut active_sources);
+                    detected_providers.push("Cursor".to_string());
+                    self.scan_cursor_db(&db, since, until, &mut by_day, &mut active_sources);
                 }
             }
         }
@@ -443,10 +475,25 @@ impl TokenProvider for LocalCliProvider {
         for raw in &self.extra_paths {
             let p = PathBuf::from(raw);
             if p.exists() {
-                self.scan_claude(&p, today, &mut acc, &mut active_sources);
+                self.scan_claude(&p, since, until, &mut by_day, &mut active_sources);
             }
         }
 
+        (by_day, detected_providers, active_sources)
+    }
+}
+
+impl TokenProvider for LocalCliProvider {
+    fn name(&self) -> &str {
+        "Local"
+    }
+
+    fn fetch_today_usage(&self) -> Result<TokenUsage, ProviderError> {
+        let today = Local::now().date_naive();
+        let (mut by_day, detected_providers, active_sources) = self.scan_range(today, today);
+
+        let mut acc = by_day.remove(&today).unwrap_or_default();
+        acc.detected_providers = detected_providers;
         acc.sort_models();
         acc.source_label = if active_sources.is_empty() {
             "Local".to_string()
@@ -456,17 +503,23 @@ impl TokenProvider for LocalCliProvider {
 
         Ok(acc)
     }
+
+    fn fetch_daily_history(&self, since: NaiveDate) -> BTreeMap<NaiveDate, TokenUsage> {
+        let today = Local::now().date_naive();
+        if since > today {
+            return BTreeMap::new();
+        }
+        let (by_day, _, _) = self.scan_range(since, today);
+        by_day
+    }
 }
 
+/// Extrae tokens nuevos facturables (`input` + `cache_creation`, y `output`),
+/// excluyendo `cache_read_input_tokens` / `cached_input_tokens` para evitar inflar el total x10-x20.
 fn extract_standard_usage(usage: &Value) -> (u64, u64) {
     let inp = usage
         .get("input_tokens")
         .or_else(|| usage.get("prompt_tokens"))
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0);
-    let cache_read = usage
-        .get("cache_read_input_tokens")
-        .or_else(|| usage.get("cached_input_tokens"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
     let cache_create = usage
@@ -479,31 +532,50 @@ fn extract_standard_usage(usage: &Value) -> (u64, u64) {
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
-    (
-        inp.saturating_add(cache_read).saturating_add(cache_create),
-        out,
-    )
+    (inp.saturating_add(cache_create), out)
 }
 
-fn is_event_today(val: &Value, field: &str, today: NaiveDate) -> bool {
-    match val.get(field).and_then(|v| v.as_str()) {
-        Some(ts_str) => match DateTime::parse_from_rfc3339(ts_str) {
-            Ok(parsed) => parsed.with_timezone(&Local).date_naive() == today,
-            Err(_) => true,
-        },
-        None => true,
+/// Parsea una fecha local desde un campo RFC3339 o timestamp Unix (segundos o milisegundos).
+/// Si falta o es inválido devuelve `None` en lugar de atribuirlo erróneamente al día de hoy.
+fn parse_event_date(val: &Value, field: &str) -> Option<NaiveDate> {
+    let raw = val.get(field)?;
+    if let Some(ts_str) = raw.as_str() {
+        if let Ok(parsed) = DateTime::parse_from_rfc3339(ts_str) {
+            return Some(parsed.with_timezone(&Local).date_naive());
+        }
+        if let Ok(num) = ts_str.trim().parse::<i64>() {
+            return unix_to_local_date(num);
+        }
+        return None;
     }
+    if let Some(num) = raw.as_i64() {
+        return unix_to_local_date(num);
+    }
+    None
 }
 
-fn collect_files_modified_today(root: &Path, today: NaiveDate, ext: &str) -> Vec<PathBuf> {
+fn unix_to_local_date(raw: i64) -> Option<NaiveDate> {
+    if raw <= 0 {
+        return None;
+    }
+    // > 10^11 indica milisegundos (ej. 1766265949000); en caso contrario segundos.
+    let dt = if raw > 100_000_000_000 {
+        Local.timestamp_millis_opt(raw).single()?
+    } else {
+        Local.timestamp_opt(raw, 0).single()?
+    };
+    Some(dt.date_naive())
+}
+
+fn collect_files_modified_since(root: &Path, since: NaiveDate, ext: &str) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    walk_dir(root, today, ext, &mut out);
+    walk_dir(root, since, ext, &mut out);
     out
 }
 
-fn walk_dir(path: &Path, today: NaiveDate, ext: &str, out: &mut Vec<PathBuf>) {
+fn walk_dir(path: &Path, since: NaiveDate, ext: &str, out: &mut Vec<PathBuf>) {
     if path.is_file() {
-        if has_ext(path, ext) && is_modified_today(path, today) {
+        if has_ext(path, ext) && is_modified_since(path, since) {
             out.push(path.to_path_buf());
         }
         return;
@@ -517,8 +589,8 @@ fn walk_dir(path: &Path, today: NaiveDate, ext: &str, out: &mut Vec<PathBuf>) {
     for entry in entries.flatten() {
         let p = entry.path();
         if p.is_dir() {
-            walk_dir(&p, today, ext, out);
-        } else if has_ext(&p, ext) && is_modified_today(&p, today) {
+            walk_dir(&p, since, ext, out);
+        } else if has_ext(&p, ext) && is_modified_since(&p, since) {
             out.push(p);
         }
     }
@@ -531,7 +603,7 @@ fn has_ext(path: &Path, expected: &str) -> bool {
         .unwrap_or(false)
 }
 
-fn is_modified_today(path: &Path, today: NaiveDate) -> bool {
+fn is_modified_since(path: &Path, since: NaiveDate) -> bool {
     let meta = match fs::metadata(path) {
         Ok(m) => m,
         Err(_) => return false,
@@ -541,14 +613,52 @@ fn is_modified_today(path: &Path, today: NaiveDate) -> bool {
         Err(_) => return false,
     };
     let dt: DateTime<Local> = modified.into();
-    dt.date_naive() == today
+    dt.date_naive() >= since
 }
 
-/// Acorta sufijos de fecha largos en nombres de modelos para mejor legibilidad en el widget.
 fn clean_model_name(raw: &str) -> String {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return "desconocido".to_string();
     }
     trimmed.to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn extract_usage_excludes_cache_reads() {
+        let u = json!({
+            "input_tokens": 2500,
+            "cache_read_input_tokens": 150000,
+            "cache_creation_input_tokens": 500,
+            "output_tokens": 400
+        });
+        assert_eq!(extract_standard_usage(&u), (3000, 400));
+
+        let codex_u = json!({
+            "input_tokens": 4000,
+            "cached_input_tokens": 3500,
+            "output_tokens": 250
+        });
+        assert_eq!(extract_standard_usage(&codex_u), (4000, 250));
+    }
+
+    #[test]
+    fn parse_event_date_rejects_missing_and_parses_rfc3339_and_unix() {
+        let missing = json!({ "other": 123 });
+        assert_eq!(parse_event_date(&missing, "created_at"), None);
+
+        let invalid = json!({ "created_at": "not-a-date" });
+        assert_eq!(parse_event_date(&invalid, "created_at"), None);
+
+        let rfc = json!({ "created_at": "2026-12-20T15:00:00Z" });
+        assert!(parse_event_date(&rfc, "created_at").is_some());
+
+        let unix_ms = json!({ "createdAt": 1766242800000_i64 });
+        assert!(parse_event_date(&unix_ms, "createdAt").is_some());
+    }
 }

@@ -1,6 +1,6 @@
 use crate::app_state::{is_valid_window_pos, PersistedState};
 use crate::config::{open_config_in_editor, AppConfig};
-use crate::history::HistorySummary;
+use crate::history::{export_history_csv, HistorySummary};
 use crate::models::{
     format_compact, format_with_commas, FetchStatus, ProviderSummary, QuotaGroup, WidgetState,
 };
@@ -236,6 +236,20 @@ impl TokenWidgetApp {
         self.minimized = false;
         self.settings_draft = Some(SettingsDraft::from_config(&self.current_config));
         ctx.request_repaint();
+    }
+
+    fn trigger_export_csv(&mut self) {
+        match export_history_csv() {
+            Ok(path) => {
+                self.tray.notify(
+                    "jm-tokendesk · CSV exportado",
+                    format!("Guardado en {}", path.display()),
+                );
+            }
+            Err(err) => {
+                self.config_warning = Some(err);
+            }
+        }
     }
 
     fn current_persisted_state(&self) -> PersistedState {
@@ -1115,6 +1129,61 @@ impl TokenWidgetApp {
                                     ));
                                 }
                             });
+
+                            // Desglose por proveedor (7d + tooltip mensual)
+                            if !hist.by_provider.is_empty() {
+                                ui.add_space(7.0);
+                                for p in hist.by_provider.iter().take(4) {
+                                    let row = ui.horizontal(|ui| {
+                                        ui.label(
+                                            RichText::new(truncate_label(&p.provider, 16))
+                                                .size(11.0)
+                                                .color(COLOR_TEXT_SECONDARY),
+                                        );
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.label(
+                                                    RichText::new(format!("${:.2}", p.week_cost_usd))
+                                                        .size(11.0)
+                                                        .color(COLOR_MUTED),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format_compact(p.week_tokens))
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(COLOR_QUOTA_OK),
+                                                );
+                                            },
+                                        );
+                                    });
+                                    row.response.on_hover_text(format!(
+                                        "{}\n7 días: {} tokens (${:.2})\nMes: {} tokens (${:.2})",
+                                        p.provider,
+                                        format_with_commas(p.week_tokens),
+                                        p.week_cost_usd,
+                                        format_with_commas(p.month_tokens),
+                                        p.month_cost_usd,
+                                    ));
+                                }
+                            }
+
+                            ui.add_space(6.0);
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Exportar historial (CSV)")
+                                            .size(11.0)
+                                            .color(COLOR_TEXT_SECONDARY),
+                                    )
+                                    .fill(COLOR_BTN_BG)
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(egui::vec2(ui.available_width(), 22.0)),
+                                )
+                                .clicked()
+                            {
+                                self.trigger_export_csv();
+                            }
                         }
                         None => {
                             let placeholder = match &snapshot.status {
@@ -1323,6 +1392,11 @@ impl TokenWidgetApp {
 
             if ui.button("Configuración…").clicked() {
                 self.open_settings(ctx);
+                ui.close_menu();
+            }
+
+            if ui.button("Exportar historial (CSV)").clicked() {
+                self.trigger_export_csv();
                 ui.close_menu();
             }
 

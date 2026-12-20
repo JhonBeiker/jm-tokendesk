@@ -37,9 +37,16 @@ mod win {
     const WM_QUIT_TRAY: u32 = WM_APP + 3;
     const WM_COMMAND: u32 = 0x0111;
     const WM_DESTROY: u32 = 0x0002;
+    const WM_HOTKEY: u32 = 0x0312;
     const WM_LBUTTONUP: u32 = 0x0202;
     const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
+
+    const MOD_ALT: u32 = 0x0001;
+    const MOD_CONTROL: u32 = 0x0002;
+    const MOD_NOREPEAT: u32 = 0x4000;
+    const VK_T: u32 = 0x54;
+    const HOTKEY_TOGGLE_ID: i32 = 1;
 
     const NIM_ADD: u32 = 0x0000_0000;
     const NIM_MODIFY: u32 = 0x0000_0001;
@@ -197,6 +204,8 @@ mod win {
         fn DestroyMenu(h_menu: HMENU) -> i32;
         fn GetCursorPos(lp_point: *mut POINT) -> i32;
         fn SetForegroundWindow(h_wnd: HWND) -> i32;
+        fn RegisterHotKey(h_wnd: HWND, id: i32, fs_modifiers: u32, vk: u32) -> i32;
+        fn UnregisterHotKey(h_wnd: HWND, id: i32) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -240,7 +249,7 @@ mod win {
             return;
         }
 
-        let lbl_toggle = to_wide_null("Mostrar / Ocultar");
+        let lbl_toggle = to_wide_null("Mostrar / Ocultar (Ctrl+Alt+T)");
         let lbl_refresh = to_wide_null("Actualizar ahora");
         let lbl_config = to_wide_null("Abrir config.toml");
         let lbl_quit = to_wide_null("Salir");
@@ -274,6 +283,12 @@ mod win {
                 }
                 0
             }
+            WM_HOTKEY => {
+                if w_param == HOTKEY_TOGGLE_ID as usize {
+                    send_action(TrayAction::ToggleVisible);
+                }
+                0
+            }
             WM_COMMAND => {
                 match w_param & 0xFFFF {
                     CMD_TOGGLE => send_action(TrayAction::ToggleVisible),
@@ -300,6 +315,7 @@ mod win {
                 0
             }
             WM_QUIT_TRAY => {
+                let _ = UnregisterHotKey(hwnd, HOTKEY_TOGGLE_ID);
                 let mut nid = NOTIFYICONDATAW::zeroed(hwnd);
                 let _ = Shell_NotifyIconW(NIM_DELETE, &mut nid);
                 let _ = DestroyWindow(hwnd);
@@ -382,8 +398,9 @@ mod win {
                 nid.u_flags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
                 nid.u_callback_message = WM_TRAYICON;
                 nid.h_icon = h_icon;
-                write_utf16_fixed(&mut nid.sz_tip, "jm-tokendesk - Monitor de tokens de IA");
+                write_utf16_fixed(&mut nid.sz_tip, "jm-tokendesk (Ctrl+Alt+T para mostrar/ocultar)");
                 let _ = Shell_NotifyIconW(NIM_ADD, &mut nid);
+                let _ = RegisterHotKey(hwnd, HOTKEY_TOGGLE_ID, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, VK_T);
 
                 let _ = hwnd_tx.send(hwnd as usize);
 
