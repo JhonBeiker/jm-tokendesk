@@ -4,10 +4,12 @@
 
 mod app_state;
 mod config;
+mod history;
 mod models;
 mod providers;
 mod tray;
 mod ui;
+mod updater;
 mod worker;
 
 use app_state::{PersistedState, SingleInstanceGuard};

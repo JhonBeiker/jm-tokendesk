@@ -1,3 +1,4 @@
+use crate::history::HistorySummary;
 use chrono::{DateTime, Local, Utc};
 use std::fmt;
 
@@ -303,6 +304,7 @@ pub enum FetchStatus {
 pub struct WidgetState {
     pub quota_groups: Vec<QuotaGroup>,
     pub usage: TokenUsage,
+    pub history: HistorySummary,
     pub status: FetchStatus,
     pub paused: bool,
     pub last_updated: Option<DateTime<Local>>,
@@ -316,6 +318,7 @@ impl WidgetState {
         Self {
             quota_groups: Vec::new(),
             usage: TokenUsage::default(),
+            history: HistorySummary::default(),
             status: FetchStatus::Loading,
             paused: false,
             last_updated: None,

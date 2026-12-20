@@ -1,11 +1,13 @@
 use crate::app_state::{is_valid_window_pos, PersistedState};
 use crate::config::{open_config_in_editor, AppConfig};
+use crate::history::HistorySummary;
 use crate::models::{
     format_compact, format_with_commas, FetchStatus, ProviderSummary, QuotaGroup, WidgetState,
 };
 use crate::providers::agy_quota::AgyQuotaProvider;
 use crate::providers::build_provider;
 use crate::tray::{TrayAction, TrayHandle};
+use crate::updater::{open_url_in_browser, spawn_update_check, UpdateInfo};
 use crate::worker::{spawn_worker, WorkerCommand};
 use chrono::Utc;
 use eframe::egui::{self, Color32, CornerRadius, Margin, PointerButton, RichText, Sense, Stroke};
@@ -37,6 +39,78 @@ const MAX_MODELS_SHOWN: usize = 4;
 enum ProviderSlide<'a> {
     Quota(&'a QuotaGroup),
     Tokens(ProviderSummary),
+    History(&'a HistorySummary),
+}
+
+/// Borrador editable en la vista de Configuración rápida.
+struct SettingsDraft {
+    use_local_cli: bool,
+    use_openai: bool,
+    use_anthropic: bool,
+    use_mock: bool,
+    agy_quota_enabled: bool,
+    daily_limit_text: String,
+    refresh_secs_text: String,
+    openai_key: String,
+    anthropic_key: String,
+    error: Option<String>,
+}
+
+impl SettingsDraft {
+    fn from_config(cfg: &AppConfig) -> Self {
+        let has = |name: &str| cfg.general.providers.iter().any(|p| p.eq_ignore_ascii_case(name));
+        Self {
+            use_local_cli: has("local_cli"),
+            use_openai: has("openai"),
+            use_anthropic: has("anthropic"),
+            use_mock: has("mock"),
+            agy_quota_enabled: cfg.providers.agy_quota.enabled,
+            daily_limit_text: cfg.general.daily_token_limit.to_string(),
+            refresh_secs_text: cfg.general.refresh_interval_secs.to_string(),
+            openai_key: cfg.providers.openai.api_key.clone(),
+            anthropic_key: cfg.providers.anthropic.api_key.clone(),
+            error: None,
+        }
+    }
+
+    fn apply_to_config(&self, cfg: &mut AppConfig) -> Result<(), String> {
+        let limit = self
+            .daily_limit_text
+            .trim()
+            .replace(',', "")
+            .parse::<u64>()
+            .map_err(|_| "Límite diario inválido (usa solo números)".to_string())?;
+        let secs = self
+            .refresh_secs_text
+            .trim()
+            .parse::<u64>()
+            .map_err(|_| "Intervalo inválido (segundos)".to_string())?;
+
+        let mut providers = Vec::new();
+        if self.use_local_cli {
+            providers.push("local_cli".to_string());
+        }
+        if self.use_openai {
+            providers.push("openai".to_string());
+        }
+        if self.use_anthropic {
+            providers.push("anthropic".to_string());
+        }
+        if self.use_mock {
+            providers.push("mock".to_string());
+        }
+        if providers.is_empty() {
+            return Err("Selecciona al menos un proveedor".to_string());
+        }
+
+        cfg.general.providers = providers;
+        cfg.general.daily_token_limit = limit;
+        cfg.general.refresh_interval_secs = secs;
+        cfg.providers.agy_quota.enabled = self.agy_quota_enabled;
+        cfg.providers.openai.api_key = self.openai_key.trim().to_string();
+        cfg.providers.anthropic.api_key = self.anthropic_key.trim().to_string();
+        Ok(())
+    }
 }
 
 /// Aplicación gráfica principal del widget flotante.
@@ -45,6 +119,10 @@ pub struct TokenWidgetApp {
     cmd_tx: Sender<WorkerCommand>,
     tray: TrayHandle,
     tray_rx: Receiver<TrayAction>,
+    update_rx: Receiver<UpdateInfo>,
+    available_update: Option<UpdateInfo>,
+    current_config: AppConfig,
+    settings_draft: Option<SettingsDraft>,
     hidden_to_tray: bool,
     opacity: f32,
     bg_alpha: u8,
@@ -76,6 +154,7 @@ impl TokenWidgetApp {
 
         let cmd_tx = Self::start_worker(&cfg, Arc::clone(&state), cc.egui_ctx.clone());
         let (tray, tray_rx) = TrayHandle::spawn(cc.egui_ctx.clone());
+        let update_rx = spawn_update_check(cc.egui_ctx.clone());
         let opacity = persisted
             .opacity
             .unwrap_or(cfg.ui.opacity)
@@ -89,6 +168,10 @@ impl TokenWidgetApp {
             cmd_tx,
             tray,
             tray_rx,
+            update_rx,
+            available_update: None,
+            current_config: cfg,
+            settings_draft: None,
             hidden_to_tray: false,
             opacity,
             bg_alpha,
@@ -122,6 +205,15 @@ impl TokenWidgetApp {
     fn reload_config(&mut self, ctx: &egui::Context) {
         let _ = self.cmd_tx.send(WorkerCommand::Stop);
         let (cfg, warning) = AppConfig::load();
+        self.apply_loaded_config(cfg, warning, ctx);
+    }
+
+    fn apply_loaded_config(
+        &mut self,
+        cfg: AppConfig,
+        warning: Option<String>,
+        ctx: &egui::Context,
+    ) {
         self.opacity = cfg.ui.opacity.clamp(0.45, 1.0);
         self.bg_alpha = (self.opacity * 255.0).round() as u8;
         self.config_warning = warning;
@@ -136,6 +228,13 @@ impl TokenWidgetApp {
         }
 
         self.cmd_tx = Self::start_worker(&cfg, Arc::clone(&self.state), ctx.clone());
+        self.current_config = cfg;
+        ctx.request_repaint();
+    }
+
+    fn open_settings(&mut self, ctx: &egui::Context) {
+        self.minimized = false;
+        self.settings_draft = Some(SettingsDraft::from_config(&self.current_config));
         ctx.request_repaint();
     }
 
@@ -299,7 +398,7 @@ impl TokenWidgetApp {
         }
     }
 
-    /// Construye la lista ordenada de slides: primero cuotas oficiales, luego proveedores locales/API.
+    /// Construye la lista ordenada de slides: cuotas oficiales, proveedores locales/API e historial.
     fn build_slides(snapshot: &WidgetState) -> Vec<ProviderSlide<'_>> {
         let mut slides = Vec::new();
         for group in &snapshot.quota_groups {
@@ -307,6 +406,9 @@ impl TokenWidgetApp {
         }
         for summary in snapshot.usage.provider_summaries() {
             slides.push(ProviderSlide::Tokens(summary));
+        }
+        if !snapshot.history.last_7_days.is_empty() {
+            slides.push(ProviderSlide::History(&snapshot.history));
         }
         slides
     }
@@ -332,6 +434,7 @@ impl TokenWidgetApp {
                 let ratio = summary.total_tokens() as f32 / snapshot.daily_token_limit.max(1) as f32;
                 Self::token_alert_color(ratio, snapshot.warning_threshold, snapshot.critical_threshold)
             }
+            Some(ProviderSlide::History(_)) => COLOR_QUOTA_OK,
             None => COLOR_MUTED,
         }
     }
@@ -353,6 +456,9 @@ impl eframe::App for TokenWidgetApp {
         // Mantiene actualizado el contador regresivo "Se reinicia en ..."
         ctx.request_repaint_after(Duration::from_secs(30));
         self.process_tray_actions(ctx);
+        if let Ok(info) = self.update_rx.try_recv() {
+            self.available_update = Some(info);
+        }
         self.maybe_persist_state(ctx, false);
 
         let snapshot = match self.state.lock() {
@@ -374,7 +480,9 @@ impl eframe::App for TokenWidgetApp {
         let border_stroke =
             Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 42));
 
-        if self.minimized {
+        if self.settings_draft.is_some() {
+            self.render_settings_card(ctx, panel_bg, border_stroke);
+        } else if self.minimized {
             self.render_minimized_pill(
                 ctx,
                 &snapshot,
@@ -500,6 +608,25 @@ impl TokenWidgetApp {
                                     );
                                 }
                             }
+                            Some(ProviderSlide::History(hist)) => {
+                                ui.label(
+                                    RichText::new("7d")
+                                        .size(12.5)
+                                        .strong()
+                                        .color(COLOR_TEXT_PRIMARY),
+                                );
+                                ui.label(
+                                    RichText::new(format_compact(hist.week_tokens))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(COLOR_QUOTA_OK),
+                                );
+                                ui.label(
+                                    RichText::new(format!("${:.2}", hist.week_cost_usd))
+                                        .size(11.5)
+                                        .color(COLOR_MUTED),
+                                );
+                            }
                             None => {
                                 ui.label(RichText::new("Cuota").size(12.5).color(COLOR_MUTED));
                             }
@@ -595,6 +722,7 @@ impl TokenWidgetApp {
                         let header_title = match slides.get(self.active_slide) {
                             Some(ProviderSlide::Quota(_)) => "MODELOS Y CUOTA",
                             Some(ProviderSlide::Tokens(_)) => "CONSUMO LOCAL HOY",
+                            Some(ProviderSlide::History(_)) => "HISTORIAL · 7 DÍAS Y MES",
                             None => "MODELOS Y CUOTA",
                         };
 
@@ -873,6 +1001,121 @@ impl TokenWidgetApp {
                                 );
                             }
                         }
+                        Some(ProviderSlide::History(hist)) => {
+                            ui.columns(2, |cols| {
+                                cols[0].label(
+                                    RichText::new("ÚLTIMOS 7 DÍAS")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(COLOR_MUTED),
+                                );
+                                cols[0].label(
+                                    RichText::new(format!("${:.2}", hist.week_cost_usd))
+                                        .size(20.0)
+                                        .strong()
+                                        .color(COLOR_TEXT_PRIMARY),
+                                );
+                                cols[0].label(
+                                    RichText::new(format!("{} tokens", format_compact(hist.week_tokens)))
+                                        .size(11.0)
+                                        .color(COLOR_QUOTA_OK),
+                                );
+
+                                cols[1].label(
+                                    RichText::new("ESTE MES")
+                                        .size(10.5)
+                                        .strong()
+                                        .color(COLOR_MUTED),
+                                );
+                                cols[1].label(
+                                    RichText::new(format!("${:.2}", hist.month_cost_usd))
+                                        .size(20.0)
+                                        .strong()
+                                        .color(COLOR_TEXT_PRIMARY),
+                                );
+                                cols[1].label(
+                                    RichText::new(format!("{} tokens", format_compact(hist.month_tokens)))
+                                        .size(11.0)
+                                        .color(COLOR_MUTED),
+                                );
+                            });
+
+                            ui.add_space(10.0);
+
+                            // Mini gráfica de barras de los últimos 7 días
+                            let max_tokens = hist
+                                .last_7_days
+                                .iter()
+                                .map(|d| d.total_tokens)
+                                .max()
+                                .unwrap_or(0)
+                                .max(1);
+
+                            let chart_h = 56.0_f32;
+                            let avail_w = ui.available_width();
+                            let count = hist.last_7_days.len().max(1) as f32;
+                            let gap = 6.0_f32;
+                            let bar_w = ((avail_w - gap * (count - 1.0)) / count).max(12.0);
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = gap;
+                                for day in &hist.last_7_days {
+                                    let (col_rect, col_resp) = ui.allocate_exact_size(
+                                        egui::vec2(bar_w, chart_h + 16.0),
+                                        Sense::hover(),
+                                    );
+                                    let track_rect = egui::Rect::from_min_size(
+                                        col_rect.min,
+                                        egui::vec2(bar_w, chart_h),
+                                    );
+                                    ui.painter().rect_filled(
+                                        track_rect,
+                                        CornerRadius::same(4),
+                                        COLOR_TRACK,
+                                    );
+
+                                    if day.total_tokens > 0 {
+                                        let frac =
+                                            (day.total_tokens as f32 / max_tokens as f32).clamp(0.08, 1.0);
+                                        let h = chart_h * frac;
+                                        let fill_rect = egui::Rect::from_min_size(
+                                            egui::pos2(track_rect.min.x, track_rect.max.y - h),
+                                            egui::vec2(bar_w, h),
+                                        );
+                                        let fill_color = if day.is_today {
+                                            COLOR_QUOTA_OK
+                                        } else {
+                                            Color32::from_rgb(76, 148, 86)
+                                        };
+                                        ui.painter().rect_filled(
+                                            fill_rect,
+                                            CornerRadius::same(4),
+                                            fill_color,
+                                        );
+                                    }
+
+                                    let day_color = if day.is_today {
+                                        COLOR_TEXT_PRIMARY
+                                    } else {
+                                        COLOR_SUBTLE
+                                    };
+                                    ui.painter().text(
+                                        egui::pos2(col_rect.center().x, track_rect.max.y + 9.0),
+                                        egui::Align2::CENTER_CENTER,
+                                        &day.short_day,
+                                        egui::FontId::proportional(10.5),
+                                        day_color,
+                                    );
+
+                                    col_resp.on_hover_text(format!(
+                                        "{}\n{} tokens · ${:.2}",
+                                        day.date,
+                                        format_with_commas(day.total_tokens),
+                                        day.cost_usd
+                                    ));
+                                }
+                            });
+                        }
                         None => {
                             let placeholder = match &snapshot.status {
                                 FetchStatus::Error { detail, .. } => detail.as_str(),
@@ -962,6 +1205,25 @@ impl TokenWidgetApp {
                                 },
                             );
                         });
+                    }
+
+                    // 4. Aviso discreto si existe una versión nueva en GitHub Releases
+                    if let Some(update) = self.available_update.clone() {
+                        ui.add_space(7.0);
+                        let btn = ui.add(
+                            egui::Button::new(
+                                RichText::new(format!("⬆ Nueva versión v{} disponible", update.version))
+                                    .size(11.0)
+                                    .strong()
+                                    .color(COLOR_QUOTA_OK),
+                            )
+                            .fill(Color32::from_rgb(24, 38, 30))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(egui::vec2(ui.available_width(), 22.0)),
+                        );
+                        if btn.clicked() {
+                            open_url_in_browser(&update.html_url);
+                        }
                     }
                 });
 
@@ -1059,6 +1321,11 @@ impl TokenWidgetApp {
 
             ui.separator();
 
+            if ui.button("Configuración…").clicked() {
+                self.open_settings(ctx);
+                ui.close_menu();
+            }
+
             if ui.button("Abrir config.toml").clicked() {
                 if let Err(err) = open_config_in_editor() {
                     self.config_warning = Some(err);
@@ -1071,6 +1338,17 @@ impl TokenWidgetApp {
                 ui.close_menu();
             }
 
+            if let Some(update) = self.available_update.clone() {
+                ui.separator();
+                if ui
+                    .button(format!("Descargar v{}", update.version))
+                    .clicked()
+                {
+                    open_url_in_browser(&update.html_url);
+                    ui.close_menu();
+                }
+            }
+
             ui.separator();
 
             if ui.button("Salir").clicked() {
@@ -1081,6 +1359,174 @@ impl TokenWidgetApp {
                 ui.close_menu();
             }
         });
+    }
+
+    /// Vista compacta de configuración dentro de la misma tarjeta flotante.
+    fn render_settings_card(
+        &mut self,
+        ctx: &egui::Context,
+        panel_bg: Color32,
+        border_stroke: Stroke,
+    ) {
+        let mut action_save = false;
+        let mut action_cancel = false;
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE)
+            .show(ctx, |ui| {
+                let interact = ui.interact(
+                    ui.max_rect(),
+                    ui.id().with("settings_surface"),
+                    Sense::drag(),
+                );
+
+                let card_frame = egui::Frame::NONE
+                    .fill(panel_bg)
+                    .stroke(border_stroke)
+                    .corner_radius(CornerRadius::same(14))
+                    .outer_margin(Margin::same(2))
+                    .inner_margin(Margin::symmetric(14, 12));
+
+                let frame_resp = card_frame.show(ui, |ui| {
+                    ui.set_width(WIDGET_WIDTH - 32.0);
+
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("CONFIGURACIÓN")
+                                .size(12.5)
+                                .strong()
+                                .color(COLOR_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("✕")
+                                            .size(12.0)
+                                            .color(COLOR_TEXT_SECONDARY),
+                                    )
+                                    .fill(COLOR_BTN_BG)
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(egui::vec2(24.0, 21.0)),
+                                )
+                                .clicked()
+                            {
+                                action_cancel = true;
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+
+                    if let Some(draft) = self.settings_draft.as_mut() {
+                        ui.label(RichText::new("Proveedores").size(11.5).strong().color(COLOR_TEXT_PRIMARY));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.checkbox(&mut draft.use_local_cli, "Local CLI");
+                            ui.checkbox(&mut draft.use_openai, "OpenAI");
+                            ui.checkbox(&mut draft.use_anthropic, "Anthropic");
+                            ui.checkbox(&mut draft.use_mock, "Mock");
+                        });
+                        ui.checkbox(&mut draft.agy_quota_enabled, "Cuota oficial agy");
+
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Límite diario:").size(11.5).color(COLOR_MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.daily_limit_text)
+                                    .desired_width(96.0),
+                            );
+                            ui.label(RichText::new("Seg:").size(11.5).color(COLOR_MUTED));
+                            ui.add(
+                                egui::TextEdit::singleline(&mut draft.refresh_secs_text)
+                                    .desired_width(44.0),
+                            );
+                        });
+
+                        ui.add_space(6.0);
+                        ui.label(RichText::new("OpenAI Admin Key (opcional)").size(11.0).color(COLOR_MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.openai_key)
+                                .password(true)
+                                .desired_width(ui.available_width()),
+                        );
+
+                        ui.add_space(4.0);
+                        ui.label(RichText::new("Anthropic Admin Key (opcional)").size(11.0).color(COLOR_MUTED));
+                        ui.add(
+                            egui::TextEdit::singleline(&mut draft.anthropic_key)
+                                .password(true)
+                                .desired_width(ui.available_width()),
+                        );
+
+                        if let Some(err) = &draft.error {
+                            ui.add_space(5.0);
+                            ui.label(RichText::new(err).size(11.0).color(COLOR_QUOTA_LOW));
+                        }
+
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Guardar y aplicar")
+                                            .size(12.0)
+                                            .strong()
+                                            .color(Color32::from_rgb(15, 23, 20)),
+                                    )
+                                    .fill(COLOR_QUOTA_OK)
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .clicked()
+                            {
+                                action_save = true;
+                            }
+
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Cancelar")
+                                            .size(12.0)
+                                            .color(COLOR_TEXT_SECONDARY),
+                                    )
+                                    .fill(COLOR_BTN_BG)
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .clicked()
+                            {
+                                action_cancel = true;
+                            }
+                        });
+                    }
+                });
+
+                let measured_h = (frame_resp.response.rect.height().ceil() + 4.0).max(260.0);
+                self.sync_window_size(ctx, egui::vec2(WIDGET_WIDTH, measured_h));
+
+                if interact.drag_started_by(PointerButton::Primary) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                }
+            });
+
+        if action_save {
+            if let Some(mut draft) = self.settings_draft.take() {
+                let mut next_cfg = self.current_config.clone();
+                match draft.apply_to_config(&mut next_cfg).and_then(|_| {
+                    next_cfg.save_to_active_path().map(|_| ())
+                }) {
+                    Ok(()) => {
+                        let _ = self.cmd_tx.send(WorkerCommand::Stop);
+                        self.apply_loaded_config(next_cfg, None, ctx);
+                    }
+                    Err(err) => {
+                        draft.error = Some(err);
+                        self.settings_draft = Some(draft);
+                    }
+                }
+            }
+        } else if action_cancel {
+            self.settings_draft = None;
+            ctx.request_repaint();
+        }
     }
 }
 

@@ -1,11 +1,11 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 
 /// Configuración raíz del widget cargada desde `config.toml` y variables de entorno.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AppConfig {
     pub general: GeneralConfig,
@@ -25,7 +25,7 @@ impl Default for AppConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct GeneralConfig {
     /// Lista de proveedores activos: "openai", "anthropic", "local_cli", "mock".
@@ -52,7 +52,7 @@ impl Default for GeneralConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct UiConfig {
     /// Opacidad del fondo (0.45 a 1.0).
@@ -80,13 +80,13 @@ impl Default for UiConfig {
 }
 
 /// Tarifas en USD por cada 1,000,000 de tokens para un modelo específico.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ModelPricing {
     pub input_per_million: f64,
     pub output_per_million: f64,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct PricingConfig {
     pub default_input_per_million: f64,
@@ -169,7 +169,7 @@ impl PricingConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize, Default)]
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
 #[serde(default)]
 pub struct ProvidersConfig {
     pub agy_quota: AgyQuotaConfig,
@@ -178,7 +178,7 @@ pub struct ProvidersConfig {
     pub local_cli: LocalCliConfig,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AgyQuotaConfig {
     /// Activa lectura oficial de cuota con `agy usage --json`.
@@ -196,7 +196,7 @@ impl Default for AgyQuotaConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct OpenAiConfig {
     pub api_key: String,
@@ -216,7 +216,7 @@ impl Default for OpenAiConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct AnthropicConfig {
     pub api_key: String,
@@ -237,7 +237,7 @@ impl Default for AnthropicConfig {
     }
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct LocalCliConfig {
     pub scan_claude_code: bool,
@@ -300,6 +300,17 @@ impl AppConfig {
         cfg.apply_env_overrides();
         cfg.sanitize();
         (cfg, config_warning)
+    }
+
+    /// Guarda la configuración actual en el archivo `config.toml` activo.
+    pub fn save_to_active_path(&mut self) -> Result<PathBuf, String> {
+        self.sanitize();
+        let path = resolve_or_create_config_path()?;
+        let content = toml::to_string_pretty(self)
+            .map_err(|e| format!("No se pudo serializar config.toml: {e}"))?;
+        fs::write(&path, content)
+            .map_err(|e| format!("No se pudo guardar config.toml: {e}"))?;
+        Ok(path)
     }
 
     fn apply_env_overrides(&mut self) {

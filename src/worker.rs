@@ -1,3 +1,4 @@
+use crate::history::HistoryStore;
 use crate::models::{FetchStatus, WidgetState};
 use crate::providers::agy_quota::AgyQuotaProvider;
 use crate::providers::TokenProvider;
@@ -28,12 +29,22 @@ pub fn spawn_worker(
     let (tx, rx) = mpsc::channel::<WorkerCommand>();
 
     thread::spawn(move || {
+        let history = HistoryStore::open_default();
+        if let Some(ref store) = history {
+            let summary = store.load_summary();
+            if let Ok(mut guard) = state.lock() {
+                guard.history = summary;
+            }
+            egui_ctx.request_repaint();
+        }
+
         let mut paused = false;
 
         // Primera consulta inmediata al iniciar el widget.
         run_fetch(
             quota_provider.as_ref(),
             token_provider.as_ref(),
+            history.as_ref(),
             &state,
             &egui_ctx,
         );
@@ -68,6 +79,7 @@ pub fn spawn_worker(
                         run_fetch(
                             quota_provider.as_ref(),
                             token_provider.as_ref(),
+                            history.as_ref(),
                             &state,
                             &egui_ctx,
                         );
@@ -77,6 +89,7 @@ pub fn spawn_worker(
                     run_fetch(
                         quota_provider.as_ref(),
                         token_provider.as_ref(),
+                        history.as_ref(),
                         &state,
                         &egui_ctx,
                     );
@@ -86,6 +99,7 @@ pub fn spawn_worker(
                         run_fetch(
                             quota_provider.as_ref(),
                             token_provider.as_ref(),
+                            history.as_ref(),
                             &state,
                             &egui_ctx,
                         );
@@ -102,6 +116,7 @@ pub fn spawn_worker(
 fn run_fetch(
     quota_provider: Option<&AgyQuotaProvider>,
     token_provider: &dyn TokenProvider,
+    history: Option<&HistoryStore>,
     state: &Arc<Mutex<WidgetState>>,
     egui_ctx: &egui::Context,
 ) {
@@ -113,9 +128,25 @@ fn run_fetch(
     let quota_result = quota_provider.map(|q| q.fetch_quota());
     let token_result = token_provider.fetch_today_usage();
 
+    let updated_history = match (&token_result, history) {
+        (Ok(usage), Some(store)) => {
+            store.record_today(
+                usage.input_tokens,
+                usage.output_tokens,
+                usage.estimated_cost_usd,
+            );
+            Some(store.load_summary())
+        }
+        _ => None,
+    };
+
     if let Ok(mut guard) = state.lock() {
         let mut any_ok = false;
         let mut primary_err = None;
+
+        if let Some(hist) = updated_history {
+            guard.history = hist;
+        }
 
         if let Some(q_res) = quota_result {
             match q_res {
