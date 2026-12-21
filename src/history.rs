@@ -401,6 +401,12 @@ pub fn export_history_csv() -> Result<PathBuf, String> {
             .creation_flags(CREATE_NO_WINDOW)
             .spawn();
     }
+    #[cfg(target_os = "macos")]
+    {
+        let _ = std::process::Command::new("open")
+            .args(["-R", &path.to_string_lossy()])
+            .spawn();
+    }
 
     Ok(path)
 }

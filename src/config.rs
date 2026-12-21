@@ -278,6 +278,13 @@ impl AppConfig {
                 }
             }
         }
+        #[cfg(target_os = "macos")]
+        if let Some(cfg_dir) = dirs::config_dir() {
+            let mac_env = cfg_dir.join("jm-tokendesk").join(".env");
+            if mac_env.is_file() {
+                let _ = dotenvy::from_path(mac_env);
+            }
+        }
 
         let mut config_warning: Option<String> = None;
         let mut cfg = match find_config_path() {
@@ -376,24 +383,48 @@ pub fn find_config_path() -> Option<PathBuf> {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    if let Some(cfg_dir) = dirs::config_dir() {
+        let mac_candidate = cfg_dir.join("jm-tokendesk").join("config.toml");
+        if mac_candidate.is_file() {
+            return Some(mac_candidate);
+        }
+    }
+
     None
 }
 
-/// Devuelve la ruta de `config.toml` activa o crea una junto al ejecutable a partir de `config.example.toml`.
+/// Devuelve la ruta de `config.toml` activa o crea una nueva a partir de `config.example.toml`.
+/// En macOS usa `~/Library/Application Support/jm-tokendesk/config.toml` para sobrevivir a actualizaciones del `.app`.
 pub fn resolve_or_create_config_path() -> Result<PathBuf, String> {
     if let Some(existing) = find_config_path() {
         return Ok(existing);
     }
 
-    let base_dir = env::current_exe()
+    let exe_dir = env::current_exe()
         .ok()
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
+
+    #[cfg(target_os = "macos")]
+    let base_dir = dirs::config_dir()
+        .map(|d| d.join("jm-tokendesk"))
+        .unwrap_or_else(|| exe_dir.clone());
+
+    #[cfg(not(target_os = "macos"))]
+    let base_dir = exe_dir.clone();
+
+    fs::create_dir_all(&base_dir)
+        .map_err(|e| format!("No se pudo crear directorio de configuración: {e}"))?;
+
     let target = base_dir.join("config.toml");
 
-    let example = base_dir.join("config.example.toml");
-    if example.is_file() {
-        fs::copy(&example, &target)
+    let example_candidates = [
+        exe_dir.join("config.example.toml"),
+        exe_dir.join("../Resources/config.example.toml"),
+    ];
+    if let Some(example) = example_candidates.iter().find(|p| p.is_file()) {
+        fs::copy(example, &target)
             .map_err(|e| format!("No se pudo copiar config.example.toml: {e}"))?;
     } else {
         let minimal = "# Configuración de jm-tokendesk\n[general]\nproviders = [\"local_cli\"]\nrefresh_interval_secs = 60\ndaily_token_limit = 500000\n";
@@ -417,9 +448,19 @@ pub fn open_config_in_editor() -> Result<(), String> {
             .spawn()
             .map_err(|e| format!("No se pudo abrir config.toml: {e}"))?;
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
     {
-        let _ = path;
+        std::process::Command::new("open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("No se pudo abrir config.toml: {e}"))?;
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        std::process::Command::new("xdg-open")
+            .arg(&path)
+            .spawn()
+            .map_err(|e| format!("No se pudo abrir config.toml: {e}"))?;
     }
     Ok(())
 }

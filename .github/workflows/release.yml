@@ -1,4 +1,4 @@
-name: Build & Release Windows Installer
+name: Build & Release Installers
 
 on:
   push:
@@ -37,30 +37,62 @@ jobs:
         shell: pwsh
         run: .\installer\build.ps1
 
-      - name: Generate SHA256 checksums
-        shell: pwsh
-        run: |
-          $files = Get-ChildItem dist\*.exe
-          $lines = foreach ($f in $files) {
-            $hash = (Get-FileHash $f.FullName -Algorithm SHA256).Hash.ToLower()
-            "$hash  $($f.Name)"
-          }
-          $lines | Set-Content -Encoding UTF8 dist\SHA256SUMS.txt
-          Get-Content dist\SHA256SUMS.txt
-
-      - name: Upload installer artifact
+      - name: Upload Windows installer artifact
         uses: actions/upload-artifact@v4
         with:
           name: jm-tokendesk-windows-installer
-          path: |
-            dist/*.exe
-            dist/SHA256SUMS.txt
+          path: dist/*.exe
+
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (Apple Silicon + Intel)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run tests
+        run: cargo test
+
+      - name: Build Universal binary and macOS DMG installer
+        run: |
+          chmod +x ./installer/build-macos.sh
+          ./installer/build-macos.sh --arch universal
+
+      - name: Upload macOS installer artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: jm-tokendesk-macos-installer
+          path: dist/*.dmg
+
+  release:
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all installer artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Generate unified SHA256 checksums
+        working-directory: release-assets
+        run: |
+          sha256sum *.exe *.dmg > SHA256SUMS.txt
+          cat SHA256SUMS.txt
 
       - name: Publish GitHub Release
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           generate_release_notes: true
           files: |
-            dist/*.exe
-            dist/SHA256SUMS.txt
+            release-assets/*.exe
+            release-assets/*.dmg
+            release-assets/SHA256SUMS.txt

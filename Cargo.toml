@@ -2,7 +2,7 @@
 name = "jm-tokendesk"
 version = "0.3.2"
 edition = "2021"
-description = "Widget flotante de escritorio en Windows para monitorear consumo de tokens de IA"
+description = "Widget flotante de escritorio para monitorear consumo de tokens de IA"
 
 [dependencies]
 eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
