@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=jm-tokendesk
+GenericName=AI Token Monitor
+Comment=Widget flotante de escritorio para monitorear consumo de tokens de IA
+Exec=jm-tokendesk
+Icon=jm-tokendesk
+Terminal=false
+Categories=Development;Utility;Monitor;
+Keywords=ai;tokens;llm;claude;openai;gemini;usage;
+StartupWMClass=jm-tokendesk

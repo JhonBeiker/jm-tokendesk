@@ -407,6 +407,14 @@ pub fn export_history_csv() -> Result<PathBuf, String> {
             .args(["-R", &path.to_string_lossy()])
             .spawn();
     }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
+    {
+        if let Some(parent) = path.parent() {
+            let _ = std::process::Command::new("xdg-open")
+                .arg(parent)
+                .spawn();
+        }
+    }
 
     Ok(path)
 }

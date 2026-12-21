@@ -278,11 +278,11 @@ impl AppConfig {
                 }
             }
         }
-        #[cfg(target_os = "macos")]
+        #[cfg(not(windows))]
         if let Some(cfg_dir) = dirs::config_dir() {
-            let mac_env = cfg_dir.join("jm-tokendesk").join(".env");
-            if mac_env.is_file() {
-                let _ = dotenvy::from_path(mac_env);
+            let user_env = cfg_dir.join("jm-tokendesk").join(".env");
+            if user_env.is_file() {
+                let _ = dotenvy::from_path(user_env);
             }
         }
 
@@ -383,11 +383,11 @@ pub fn find_config_path() -> Option<PathBuf> {
         }
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     if let Some(cfg_dir) = dirs::config_dir() {
-        let mac_candidate = cfg_dir.join("jm-tokendesk").join("config.toml");
-        if mac_candidate.is_file() {
-            return Some(mac_candidate);
+        let user_candidate = cfg_dir.join("jm-tokendesk").join("config.toml");
+        if user_candidate.is_file() {
+            return Some(user_candidate);
         }
     }
 
@@ -395,7 +395,8 @@ pub fn find_config_path() -> Option<PathBuf> {
 }
 
 /// Devuelve la ruta de `config.toml` activa o crea una nueva a partir de `config.example.toml`.
-/// En macOS usa `~/Library/Application Support/jm-tokendesk/config.toml` para sobrevivir a actualizaciones del `.app`.
+/// En macOS/Linux usa el directorio de configuración del usuario (`dirs::config_dir()/jm-tokendesk/config.toml`)
+/// para sobrevivir a actualizaciones del paquete.
 pub fn resolve_or_create_config_path() -> Result<PathBuf, String> {
     if let Some(existing) = find_config_path() {
         return Ok(existing);
@@ -406,12 +407,12 @@ pub fn resolve_or_create_config_path() -> Result<PathBuf, String> {
         .and_then(|p| p.parent().map(|d| d.to_path_buf()))
         .unwrap_or_else(|| PathBuf::from("."));
 
-    #[cfg(target_os = "macos")]
+    #[cfg(not(windows))]
     let base_dir = dirs::config_dir()
         .map(|d| d.join("jm-tokendesk"))
         .unwrap_or_else(|| exe_dir.clone());
 
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
     let base_dir = exe_dir.clone();
 
     fs::create_dir_all(&base_dir)
@@ -422,6 +423,8 @@ pub fn resolve_or_create_config_path() -> Result<PathBuf, String> {
     let example_candidates = [
         exe_dir.join("config.example.toml"),
         exe_dir.join("../Resources/config.example.toml"),
+        exe_dir.join("../share/jm-tokendesk/config.example.toml"),
+        PathBuf::from("/usr/share/jm-tokendesk/config.example.toml"),
     ];
     if let Some(example) = example_candidates.iter().find(|p| p.is_file()) {
         fs::copy(example, &target)

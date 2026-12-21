@@ -1,11 +1,11 @@
 [package]
 name = "jm-tokendesk"
-version = "0.3.3"
+version = "0.3.4"
 edition = "2021"
 description = "Widget flotante de escritorio para monitorear consumo de tokens de IA"
 
 [dependencies]
-eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts"] }
+eframe = { version = "0.31", default-features = false, features = ["glow", "default_fonts", "x11", "wayland"] }
 ureq = { version = "2.12", default-features = false, features = ["json", "tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
