@@ -1,6 +1,6 @@
 [package]
 name = "jm-tokendesk"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "Widget flotante de escritorio en Windows para monitorear consumo de tokens de IA"
 

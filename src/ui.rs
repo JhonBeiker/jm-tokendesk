@@ -238,6 +238,13 @@ impl TokenWidgetApp {
         ctx.request_repaint();
     }
 
+    fn quit_app(&mut self, ctx: &egui::Context) {
+        self.maybe_persist_state(ctx, true);
+        self.tray.shutdown();
+        let _ = self.cmd_tx.send(WorkerCommand::Stop);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+    }
+
     fn trigger_export_csv(&mut self) {
         match export_history_csv() {
             Ok(path) => {
@@ -653,6 +660,24 @@ impl TokenWidgetApp {
                         }
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let close_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×")
+                                            .size(14.5)
+                                            .strong()
+                                            .color(COLOR_TEXT_SECONDARY),
+                                    )
+                                    .fill(COLOR_BTN_BG)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(egui::vec2(22.0, 21.0)),
+                                )
+                                .on_hover_text("Cerrar jm-tokendesk");
+
+                            if close_btn.clicked() {
+                                self.quit_app(ctx);
+                            }
+
                             let expand_btn = ui
                                 .add(
                                     egui::Button::new(
@@ -754,6 +779,24 @@ impl TokenWidgetApp {
                         );
 
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let close_btn = ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("×")
+                                            .size(14.5)
+                                            .strong()
+                                            .color(COLOR_TEXT_SECONDARY),
+                                    )
+                                    .fill(COLOR_BTN_BG)
+                                    .corner_radius(CornerRadius::same(5))
+                                    .min_size(egui::vec2(24.0, 21.0)),
+                                )
+                                .on_hover_text("Cerrar jm-tokendesk");
+
+                            if close_btn.clicked() {
+                                self.quit_app(ctx);
+                            }
+
                             let min_btn = ui
                                 .add(
                                     egui::Button::new(
@@ -1287,7 +1330,7 @@ impl TokenWidgetApp {
                         ui.add_space(7.0);
                         let btn = ui.add(
                             egui::Button::new(
-                                RichText::new(format!("⬆ Nueva versión v{} disponible", update.version))
+                                RichText::new(format!("↑ Nueva versión v{} disponible", update.version))
                                     .size(11.0)
                                     .strong()
                                     .color(COLOR_QUOTA_OK),
@@ -1375,7 +1418,7 @@ impl TokenWidgetApp {
                 ] {
                     let selected = (self.opacity - value).abs() < 0.03;
                     let text = if selected {
-                        format!("✓ {label}")
+                        format!("• {label}")
                     } else {
                         format!("   {label}")
                     };
@@ -1481,8 +1524,9 @@ impl TokenWidgetApp {
                             if ui
                                 .add(
                                     egui::Button::new(
-                                        RichText::new("✕")
-                                            .size(12.0)
+                                        RichText::new("×")
+                                            .size(14.0)
+                                            .strong()
                                             .color(COLOR_TEXT_SECONDARY),
                                     )
                                     .fill(COLOR_BTN_BG)
