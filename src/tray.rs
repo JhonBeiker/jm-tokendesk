@@ -7,6 +7,7 @@ use std::sync::mpsc::{self, Receiver, Sender};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayAction {
     ToggleVisible,
+    SetVisible(bool),
     RefreshNow,
     OpenConfig,
     Quit,
@@ -36,11 +37,14 @@ mod win {
     const WM_NOTIFY_MSG: u32 = WM_APP + 2;
     const WM_QUIT_TRAY: u32 = WM_APP + 3;
     const WM_COMMAND: u32 = 0x0111;
+    const WM_CLOSE: u32 = 0x0010;
     const WM_DESTROY: u32 = 0x0002;
     const WM_HOTKEY: u32 = 0x0312;
     const WM_LBUTTONUP: u32 = 0x0202;
-    const WM_LBUTTONDBLCLK: u32 = 0x0203;
     const WM_RBUTTONUP: u32 = 0x0205;
+
+    const SW_SHOW: i32 = 5;
+    const SW_RESTORE: i32 = 9;
 
     const MOD_ALT: u32 = 0x0001;
     const MOD_CONTROL: u32 = 0x0002;
@@ -161,7 +165,10 @@ mod win {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
+        fn GetCurrentProcessId() -> u32;
     }
+
+    type WndEnumProc = unsafe extern "system" fn(HWND, LPARAM) -> i32;
 
     #[link(name = "user32")]
     extern "system" {
@@ -206,6 +213,12 @@ mod win {
         fn SetForegroundWindow(h_wnd: HWND) -> i32;
         fn RegisterHotKey(h_wnd: HWND, id: i32, fs_modifiers: u32, vk: u32) -> i32;
         fn UnregisterHotKey(h_wnd: HWND, id: i32) -> i32;
+        fn EnumWindows(lp_enum_func: WndEnumProc, l_param: LPARAM) -> i32;
+        fn GetWindowThreadProcessId(h_wnd: HWND, lpdw_process_id: *mut u32) -> u32;
+        fn GetWindowTextW(h_wnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
+        fn IsWindowVisible(h_wnd: HWND) -> i32;
+        fn IsIconic(h_wnd: HWND) -> i32;
+        fn ShowWindow(h_wnd: HWND, n_cmd_show: i32) -> i32;
     }
 
     #[link(name = "shell32")]
@@ -267,6 +280,62 @@ mod win {
         let _ = DestroyMenu(menu);
     }
 
+    struct FindWindowCtx {
+        pid: u32,
+        found: HWND,
+    }
+
+    unsafe extern "system" fn enum_windows_proc(hwnd: HWND, l_param: LPARAM) -> i32 {
+        let ctx = &mut *(l_param as *mut FindWindowCtx);
+        let mut win_pid: u32 = 0;
+        let _ = GetWindowThreadProcessId(hwnd, &mut win_pid);
+        if win_pid != ctx.pid {
+            return 1;
+        }
+        let mut title_buf = [0u16; 64];
+        let len = GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32);
+        if len > 0 {
+            let title = String::from_utf16_lossy(&title_buf[..len as usize]);
+            if title == "jm-tokendesk" {
+                ctx.found = hwnd;
+                return 0;
+            }
+        }
+        1
+    }
+
+    unsafe fn find_main_window() -> HWND {
+        let mut ctx = FindWindowCtx {
+            pid: GetCurrentProcessId(),
+            found: null_mut(),
+        };
+        let _ = EnumWindows(enum_windows_proc, (&mut ctx as *mut FindWindowCtx) as LPARAM);
+        ctx.found
+    }
+
+    /// Alterna visibilidad del widget principal.
+    /// En Windows, una ventana oculta (`SW_HIDE`) no recibe `WM_PAINT`, por lo que `egui::request_repaint()`
+    /// por sí solo no despierta `eframe::App::update()`. Al mostrar, debemos llamar `ShowWindow` directamente
+    /// para que Windows entregue `WM_PAINT` y despierte el loop de eframe.
+    unsafe fn toggle_main_window() {
+        let main_hwnd = find_main_window();
+        if main_hwnd.is_null() {
+            send_action(TrayAction::ToggleVisible);
+            return;
+        }
+
+        let is_visible = IsWindowVisible(main_hwnd) != 0;
+        let is_iconic = IsIconic(main_hwnd) != 0;
+        if !is_visible || is_iconic {
+            let cmd = if is_iconic { SW_RESTORE } else { SW_SHOW };
+            let _ = ShowWindow(main_hwnd, cmd);
+            let _ = SetForegroundWindow(main_hwnd);
+            send_action(TrayAction::SetVisible(true));
+        } else {
+            send_action(TrayAction::SetVisible(false));
+        }
+    }
+
     unsafe extern "system" fn wnd_proc(
         hwnd: HWND,
         msg: u32,
@@ -277,7 +346,7 @@ mod win {
             WM_TRAYICON => {
                 let event = (l_param as u32) & 0xFFFF;
                 match event {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => send_action(TrayAction::ToggleVisible),
+                    WM_LBUTTONUP => toggle_main_window(),
                     WM_RBUTTONUP => show_context_menu(hwnd),
                     _ => {}
                 }
@@ -285,16 +354,30 @@ mod win {
             }
             WM_HOTKEY => {
                 if w_param == HOTKEY_TOGGLE_ID as usize {
-                    send_action(TrayAction::ToggleVisible);
+                    toggle_main_window();
                 }
                 0
             }
             WM_COMMAND => {
                 match w_param & 0xFFFF {
-                    CMD_TOGGLE => send_action(TrayAction::ToggleVisible),
+                    CMD_TOGGLE => toggle_main_window(),
                     CMD_REFRESH => send_action(TrayAction::RefreshNow),
-                    CMD_CONFIG => send_action(TrayAction::OpenConfig),
-                    CMD_QUIT => send_action(TrayAction::Quit),
+                    CMD_CONFIG => {
+                        let main_hwnd = find_main_window();
+                        if !main_hwnd.is_null() && IsWindowVisible(main_hwnd) == 0 {
+                            let _ = crate::config::open_config_in_editor();
+                        } else {
+                            send_action(TrayAction::OpenConfig);
+                        }
+                    }
+                    CMD_QUIT => {
+                        let main_hwnd = find_main_window();
+                        if !main_hwnd.is_null() && IsWindowVisible(main_hwnd) == 0 {
+                            let _ = PostMessageW(main_hwnd, WM_CLOSE, 0, 0);
+                        } else {
+                            send_action(TrayAction::Quit);
+                        }
+                    }
                     _ => {}
                 }
                 0

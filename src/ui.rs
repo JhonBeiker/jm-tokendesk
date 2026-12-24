@@ -292,6 +292,9 @@ impl TokenWidgetApp {
                     let next_visible = self.hidden_to_tray;
                     self.set_visible(ctx, next_visible);
                 }
+                TrayAction::SetVisible(visible) => {
+                    self.set_visible(ctx, visible);
+                }
                 TrayAction::RefreshNow => {
                     let _ = self.cmd_tx.send(WorkerCommand::RefreshNow);
                 }
